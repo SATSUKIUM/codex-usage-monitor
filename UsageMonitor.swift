@@ -100,7 +100,7 @@ final class CodexReader {
             var data = try JSONSerialization.data(withJSONObject: object); data.append(10)
             try input.fileHandleForWriting.write(contentsOf: data)
         }
-        try send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "openai_usage_monitor", "version": "1.6.1"]]])
+        try send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "openai_usage_monitor", "version": "1.7.1"]]])
         var buffer = Data()
         while true {
             let chunk = output.fileHandleForReading.availableData
@@ -268,6 +268,8 @@ final class HistoryStore {
 }
 
 final class HistoryChart: NSView {
+    var binCount = 96
+    var showFiveHourMarker = false
     var seriesColor: NSColor = .systemTeal
     var points: [HistoryPoint] = []
     var start = Date()
@@ -292,13 +294,32 @@ final class HistoryChart: NSView {
             let x = min(bounds.width - size.width, max(0, plot.minX + plot.width * fraction - size.width / 2))
             text.draw(at: NSPoint(x: x, y: 8), withAttributes: attributes)
         }
+        defer {
+            if showFiveHourMarker {
+                let markerDate = end.addingTimeInterval(-5 * 3600)
+                if markerDate >= start && markerDate <= end {
+                    let fraction = markerDate.timeIntervalSince(start) / duration
+                    let x = plot.minX + plot.width * fraction
+                    let marker = NSBezierPath()
+                    marker.move(to: NSPoint(x: x, y: plot.minY))
+                    marker.line(to: NSPoint(x: x, y: plot.maxY))
+                    marker.lineWidth = 1
+                    marker.setLineDash([3, 3], count: 2, phase: 0)
+                    NSColor.secondaryLabelColor.withAlphaComponent(0.85).setStroke()
+                    marker.stroke()
+                    let caption = "5時間前" as NSString
+                    let textWidth = caption.size(withAttributes: attributes).width
+                    caption.draw(at: NSPoint(x: min(plot.maxX - textWidth, x + 4), y: plot.maxY + 2), withAttributes: attributes)
+                }
+            }
+        }
         guard !points.isEmpty else {
             let text = "この期間の記録はありません" as NSString
             let size = text.size(withAttributes: attributes)
             text.draw(at: NSPoint(x: plot.midX - size.width / 2, y: plot.midY), withAttributes: attributes)
             return
         }
-        let count = max(1, Int(plot.width / 4))
+        let count = binCount
         let step = plot.width / CGFloat(count)
         var bins = [HistoryPoint?](repeating: nil, count: count)
         for point in points where point.time >= start && point.time <= end {
@@ -306,26 +327,50 @@ final class HistoryChart: NSView {
             let index = min(count - 1, Int(fraction * Double(count)))
             bins[index] = point
         }
-        func drawBar(at index: Int, value: Double, estimated: Bool) {
-            let height = max(1, plot.height * value / 100)
-            let bar = NSRect(x: plot.minX + CGFloat(index) * step, y: plot.minY,
-                             width: max(1, step - 1), height: height)
-            seriesColor.withAlphaComponent(estimated ? 0.74 : 0.9).setFill()
-            NSBezierPath(rect: bar).fill()
-        }
-        var previous: (index: Int, value: Double)?
-        for (index, point) in bins.enumerated() {
-            guard let point = point else { continue }
-            if let previous = previous, index - previous.index > 1 {
-                for gap in (previous.index + 1)..<index {
-                    let fraction = Double(gap - previous.index) / Double(index - previous.index)
-                    let value = previous.value + (point.remaining - previous.value) * fraction
-                    drawBar(at: gap, value: value, estimated: true)
+        guard let first = bins.firstIndex(where: { $0 != nil }),
+              let last = bins.lastIndex(where: { $0 != nil }) else { return }
+
+        var heights = [Double](repeating: 0, count: count)
+        var previousIndex = first
+        for index in first...last {
+            guard let point = bins[index] else { continue }
+            heights[index] = point.remaining
+            if index - previousIndex > 1 {
+                for gap in (previousIndex + 1)..<index {
+                    let fraction = Double(gap - previousIndex) / Double(index - previousIndex)
+                    heights[gap] = heights[previousIndex] + fraction * (point.remaining - heights[previousIndex])
                 }
             }
-            drawBar(at: index, value: point.remaining, estimated: false)
-            previous = (index, point.remaining)
+            previousIndex = index
         }
+
+        let outline = NSBezierPath()
+        let observed = NSBezierPath()
+        let estimated = NSBezierPath()
+        func x(_ index: Int) -> CGFloat { plot.minX + CGFloat(index) * step }
+        func y(_ index: Int) -> CGFloat { plot.minY + plot.height * heights[index] / 100 }
+        outline.move(to: NSPoint(x: x(first), y: y(first)))
+        for index in first...last {
+            let left = NSPoint(x: x(index), y: y(index))
+            let right = NSPoint(x: x(index + 1), y: y(index))
+            outline.line(to: left)
+            outline.line(to: right)
+            let line = bins[index] == nil ? estimated : observed
+            line.move(to: index == first ? left : NSPoint(x: left.x, y: y(index - 1)))
+            line.line(to: left)
+            line.line(to: right)
+        }
+        outline.line(to: NSPoint(x: x(last + 1), y: plot.minY))
+        outline.line(to: NSPoint(x: x(first), y: plot.minY))
+        outline.close()
+        seriesColor.withAlphaComponent(0.21).setFill()
+        outline.fill()
+        observed.lineWidth = 1.35
+        estimated.lineWidth = 1.35
+        seriesColor.withAlphaComponent(0.74).setStroke()
+        estimated.stroke()
+        seriesColor.withAlphaComponent(0.9).setStroke()
+        observed.stroke()
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
@@ -349,6 +394,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var historyLoading = false
     var activeTab = 0
     var historyDays = 7
+    let historyBinCounts = [288, 96, 48]
+    var historyResolution: Int {
+        let index = UserDefaults.standard.object(forKey: "historyResolution") as? Int ?? 1
+        return historyBinCounts.indices.contains(index) ? index : 1
+    }
+    @objc func changeHistoryResolution(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard historyBinCounts.indices.contains(index) else { return }
+        UserDefaults.standard.set(index, forKey: "historyResolution")
+        refreshUI()
+    }
     @objc func switchTab(_ sender: NSSwitch) {
         activeTab = sender.state == .on ? 1 : 0
         refreshUI()
@@ -598,7 +654,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if activeTab == 1 {
             let range = NSSegmentedControl(labels: ["24時間", "7日", "30日"], trackingMode: .selectOne, target: self, action: #selector(changeHistoryRange(_:)))
             range.selectedSegment = [1, 7, 30].firstIndex(of: historyDays) ?? 1; range.controlSize = .small
-            append(range)
+            let resolution = NSPopUpButton(frame: .zero, pullsDown: false)
+            resolution.controlSize = .small
+            resolution.addItems(withTitles: ["細かく", "標準", "粗く"])
+            resolution.selectItem(at: historyResolution)
+            resolution.setAccessibilityLabel("集計間隔")
+            resolution.target = self
+            resolution.action = #selector(changeHistoryResolution(_:))
+            append(row([range, spacer(), label("集計間隔", size: 11), resolution]))
             let end = Date()
             let start = end.addingTimeInterval(-Double(historyDays) * 86400)
             for window in CodexWindow.allCases {
@@ -607,7 +670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 append(title)
                 let chart = HistoryChart()
                 chart.seriesColor = window.accentColor
+                chart.binCount = historyBinCounts[historyResolution]
                 chart.points = historySeries[window] ?? []
+                chart.showFiveHourMarker = window == .fiveHours && historyDays == 1
                 chart.end = end
                 chart.start = start
                 chart.setAccessibilityElement(true)
@@ -698,6 +763,7 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: multiple buckets, legacy fallback, missing data, clamping, server availability")
 } else if CommandLine.arguments.contains("--chart-preview") {
     let chart = HistoryChart(frame: NSRect(x: 0, y: 0, width: 440, height: 220))
+    chart.showFiveHourMarker = true
     chart.end = Date(); chart.start = chart.end.addingTimeInterval(-86400)
     for i in 0..<720 {
         if (260...350).contains(i) { continue }
